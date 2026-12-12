@@ -1,9 +1,7 @@
-using GitHubAdaptor;
 using GitHubAdaptor.Models;
 using GitHubAdaptor.Webhook;
 using ManInBlack.AI;
 using ManInBlack.AI.Configuration;
-using ManInBlack.AI.Persistence;
 using Serilog;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -14,22 +12,16 @@ var githubSettings = new GitHubSettings();
 builder.Configuration.GetSection("GitHub").Bind(githubSettings);
 
 builder.Services.AddSerilog(loggerConfig => loggerConfig.ReadFrom.Configuration(builder.Configuration));
-builder.Services.AddHttpClient();
 builder.Services.AddSingleton(githubSettings);
-builder.Services.AddManInBlack()
-    .UseConfiguration(builder.Configuration)
-    .AddPipeline("github", pipeline => pipeline.UseDefault());
-
-// 启用 SQLite 持久化（覆盖默认内存存储）
-builder.Services.AddManInBlackSqlitePersistence();
-
-builder.Services.AddAutoRegisteredServices();
+builder.Services.AddManInBlack().UseConfiguration(builder.Configuration);
+// 评审只使用聊天客户端，避免启动共享配置中与评审无关的 MCP 服务。
+builder.Services.PostConfigure<ManInBlackSettings>(settings => settings.McpServers.Clear());
 
 var app = builder.Build();
 
 app.UseMiddleware<GitHubWebhookMiddleware>();
 
-app.MapPost(githubSettings.WebhookEndpoint, async (
+app.MapPost(githubSettings.WebhookEndpoint, (
     HttpContext context,
     GitHubEventDispatcher dispatcher) =>
 {
@@ -40,7 +32,7 @@ app.MapPost(githubSettings.WebhookEndpoint, async (
     {
         try
         {
-            await dispatcher.DispatchAsync(eventType, body);
+            await dispatcher.DispatchAsync(eventType, body, app.Lifetime.ApplicationStopping);
         }
         catch (Exception ex)
         {

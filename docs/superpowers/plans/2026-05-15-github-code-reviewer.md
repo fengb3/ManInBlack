@@ -1,5 +1,7 @@
 # GitHub App Code Reviewer 实施计划
 
+> 本文保留早期实施计划。当前适配器已移除对 `gh` 的依赖，配置和验证步骤请以 [GitHub 适配器指南](../../github-adaptor-guide.md) 为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 构建 GitHub App，自动监听 PR 事件并使用 ManInBlack AI agent 进行 code review，以行内评论 + PR 总结形式发布结果。
@@ -163,6 +165,9 @@ public class PullRequestPayload
 
 public class PullRequest
 {
+    [JsonPropertyName("draft")]
+    public bool? Draft { get; set; }
+
     [JsonPropertyName("number")]
     public int Number { get; set; }
 
@@ -512,14 +517,14 @@ public class GitHubWebhookMiddleware(
 ```csharp
 using GitHubAdaptor.Handlers;
 using GitHubAdaptor.Models;
-using ManInBlack.AI.Abstraction;
+using ManInBlack.AI.Abstraction.Attributes;
 using Microsoft.Extensions.Logging;
 
 namespace GitHubAdaptor.Webhook;
 
 [ServiceRegister.Singleton]
 public class GitHubEventDispatcher(
-    PullRequestHandler handler,
+    IPullRequestHandler handler,
     ILogger<GitHubEventDispatcher> logger)
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -544,9 +549,15 @@ public class GitHubEventDispatcher(
             return;
         }
 
-        if (payload.Action is not ("opened" or "synchronize"))
+        if (payload.Action is not ("opened" or "synchronize" or "ready_for_review"))
         {
             logger.LogDebug("忽略 PR action: {Action}", payload.Action);
+            return;
+        }
+
+        if (payload.PullRequest is not { Draft: false })
+        {
+            logger.LogDebug("跳过草稿或草稿状态未知的 PR #{Number}", payload.Number);
             return;
         }
 
@@ -590,17 +601,22 @@ git commit -m "🌐 实现 Webhook 签名验证与事件路由"
 using GitHubAdaptor.Models;
 using GitHubAdaptor.Services;
 using ManInBlack.AI;
-using ManInBlack.AI.Abstraction;
+using ManInBlack.AI.Abstraction.Attributes;
 using Microsoft.Extensions.Logging;
 
 namespace GitHubAdaptor.Handlers;
 
-[ServiceRegister.Singleton]
+public interface IPullRequestHandler
+{
+    Task HandleAsync(PullRequestPayload payload, CancellationToken ct = default);
+}
+
+[ServiceRegister.Singleton.As<IPullRequestHandler>]
 public class PullRequestHandler(
     GitHubAppTokenService tokenService,
     GitHubCliSetup cliSetup,
     AgentFactory agentFactory,
-    ILogger<PullRequestHandler> logger)
+    ILogger<PullRequestHandler> logger) : IPullRequestHandler
 {
     public async Task HandleAsync(PullRequestPayload payload, CancellationToken ct = default)
     {
@@ -896,6 +912,8 @@ git commit -m "📝 添加 GitHub App 配置与 agent 定义"
 
 ## Self-Review
 
+运行 `dotnet test test/GitHubAdaptor.Tests` 验证事件分发。测试使用手写的 `IPullRequestHandler` 替身记录调用，确认只有指定动作的非草稿 PR 会进入评审，草稿、状态缺失、其他动作和 Issue 等非 PR 事件均会跳过。
+
 **1. Spec 覆盖检查：**
 
 | 设计要求 | 对应 Task |
@@ -903,7 +921,7 @@ git commit -m "📝 添加 GitHub App 配置与 agent 定义"
 | GitHub App 注册与权限 | Task 2 (GitHubSettings), Task 3 (token 服务) |
 | gh CLI 替代自定义 AiTool | Task 4 (GitHubCliSetup), Task 6 (PullRequestHandler 中 agent 通过 CommandLineTools 调用 gh) |
 | HMAC-SHA256 签名验证 | Task 5 (GitHubWebhookMiddleware) |
-| 事件路由 (pull_request opened/synchronize) | Task 5 (GitHubEventDispatcher) |
+| 只有非草稿 PR 的 `opened`、`synchronize`、`ready_for_review` 事件触发评审 | Task 5 (GitHubEventDispatcher) |
 | JWT → installation token 换取 + 缓存 | Task 3 (GitHubAppTokenService) |
 | Diff + 按需读取完整文件 | Task 6 (agent system prompt 中指导 gh api) |
 | 行内评论 + PR 总结 | Task 6 (agent system prompt 中指导 gh api reviews) |

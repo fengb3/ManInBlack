@@ -8,6 +8,7 @@
     <File Path="docs/configuration-guide.md" />
     <File Path="docs/eventbus-guide.md" />
     <File Path="docs/feishu-guide.md" />
+    <File Path="docs/github-adaptor-guide.md" />
     <File Path="docs/hooks-guide.md" />
     <File Path="docs/middleware-guide.md" />
     <File Path="docs/provider-guide.md" />
@@ -41,5 +42,6 @@
   <Folder Name="/Test/">
     <Project Path="test/Dashboard.Tests/Dashboard.Tests.csproj" />
     <Project Path="test/FeishuAdaptor.Tests/FeishuAdaptor.Tests.csproj" />
+    <Project Path="test/GitHubAdaptor.Tests/GitHubAdaptor.Tests.csproj" />
   </Folder>
 </Solution>

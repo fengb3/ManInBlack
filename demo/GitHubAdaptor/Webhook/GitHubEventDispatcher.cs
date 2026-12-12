@@ -7,7 +7,7 @@ namespace GitHubAdaptor.Webhook;
 
 [ServiceRegister.Singleton]
 public class GitHubEventDispatcher(
-    PullRequestHandler handler,
+    IPullRequestHandler handler,
     ILogger<GitHubEventDispatcher> logger)
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -32,9 +32,15 @@ public class GitHubEventDispatcher(
             return;
         }
 
-        if (payload.Action is not ("opened" or "synchronize"))
+        if (payload.Action is not ("opened" or "synchronize" or "ready_for_review"))
         {
             logger.LogDebug("忽略 PR action: {Action}", payload.Action);
+            return;
+        }
+
+        if (payload.PullRequest is not { Draft: false })
+        {
+            logger.LogDebug("跳过草稿或草稿状态未知的 PR #{Number}", payload.Number);
             return;
         }
 

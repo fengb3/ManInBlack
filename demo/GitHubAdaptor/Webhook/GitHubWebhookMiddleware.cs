@@ -36,7 +36,8 @@ public class GitHubWebhookMiddleware(
         context.Request.Body.Position = 0;
 
         var signatureHeader = context.Request.Headers["X-Hub-Signature-256"].FirstOrDefault();
-        if (string.IsNullOrEmpty(signatureHeader) || !VerifySignature(body, signatureHeader))
+        if (string.IsNullOrWhiteSpace(settings.WebhookSecret)
+            || string.IsNullOrEmpty(signatureHeader) || !VerifySignature(body, signatureHeader))
         {
             logger.LogWarning("Webhook 签名验证失败");
             context.Response.StatusCode = StatusCodes.Status401Unauthorized;

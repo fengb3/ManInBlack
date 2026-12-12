@@ -1,5 +1,7 @@
 # GitHub App Code Reviewer 设计文档
 
+> 本文保留早期设计。当前适配器直接调用 GitHub API，配置、评审与复审规则请以 [GitHub 适配器指南](../../github-adaptor-guide.md) 为准。
+
 ## 概述
 
 基于 ManInBlack AI 框架构建 GitHub App，自动监听仓库 PR 事件，触发 AI agent 进行 code review，以行内评论 + PR 总结的形式发布审查结果。部署方式为 ASP.NET Core Web API 容器化部署。
@@ -23,7 +25,7 @@
 | Metadata | Read | 基本仓库信息（默认） |
 
 **订阅事件：**
-- `pull_request`（opened, synchronize）
+- `pull_request`（非草稿 PR 的 `opened`、`synchronize`、`ready_for_review` 触发评审）
 - `installation`（安装/卸载）
 
 **Review 提交方式：**
@@ -46,14 +48,14 @@ demo/GitHubAdaptor/
 │   └── GitHubEventDispatcher.cs        # 事件反序列化 + 路由到对应 Handler
 │
 ├── Handlers/
-│   └── PullRequestHandler.cs           # 处理 opened/synchronize → 触发 review
+│   └── PullRequestHandler.cs           # 获取 PR 差异并启动评审
 │
 ├── Services/
 │   ├── GitHubAppTokenService.cs        # JWT 生成 → installation token 换取 + 缓存
 │   └── GitHubCliSetup.cs              # 用 token 配置 gh CLI 认证（gh auth login --with-token）
 │
 ├── Models/
-│   └── GitHubWebhookPayload.cs         # Webhook payload 模型
+│   └── PullRequestPayload.cs           # Webhook 数据模型，含 pull_request.draft
 │
 └── Health/
     └── HealthChecks.cs                 # GET /health 健康检查端点
@@ -81,15 +83,18 @@ Agent 复用现有 Provider 配置（OpenAI/Anthropic/Gemini），不单独配�
 
 ## Review 流程
 
+`GitHubEventDispatcher` 只处理 `X-GitHub-Event: pull_request`，且要求 `pull_request.draft` 明确为 `false`。草稿 PR 在创建和推送提交时都跳过评审。将草稿标记为可评审后，`ready_for_review` 会触发评审，无需再推送提交。
+
 ```
-GitHub PR Event (opened / synchronize)
+GitHub Webhook
     │
     ▼
 GitHubWebhookMiddleware
     │  验证 X-Hub-Signature-256（HMAC-SHA256）
     ▼
 GitHubEventDispatcher
-    │  过滤：仅处理 pull_request 事件，action = opened | synchronize
+    │  仅处理 pull_request 事件，要求 pull_request.draft = false
+    │  action = opened | synchronize | ready_for_review
     │  提取：installation_id, repository, pr_number
     ▼
 PullRequestHandler
@@ -142,7 +147,7 @@ GitHub App 敏感配置（AppId、WebhookSecret）通过环境变量注入，在
 ## Webhook 安全性
 
 - **签名验证：** HMAC-SHA256，比对 `X-Hub-Signature-256` header，不匹配返回 401
-- **事件过滤：** 只处理 `pull_request` 的 `opened` 和 `synchronize` action，其余返回 200 直接丢弃
+- **事件过滤** 通过验证的 Webhook 返回 200，由后台分发。缺少 PR 对象或草稿状态、动作不在上述范围内的请求，以及 `issues`、`issue_comment` 等非 PR 事件均不触发评审。
 - **凭证清理：** 每次 review 完成后执行 `gh auth logout`
 - **私钥保护：** 私钥文件权限 600，仅容器内可读
 

@@ -20,6 +20,9 @@ public class PullRequestPayload
 
 public class PullRequest
 {
+    [JsonPropertyName("draft")]
+    public bool? Draft { get; set; }
+
     [JsonPropertyName("number")]
     public int Number { get; set; }
 

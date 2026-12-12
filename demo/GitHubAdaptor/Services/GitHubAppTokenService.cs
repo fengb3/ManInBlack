@@ -2,17 +2,51 @@ using ManInBlack.AI.Abstraction.Attributes;
 using GitHubAdaptor.Models;
 using Microsoft.Extensions.Logging;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 
 namespace GitHubAdaptor.Services;
 
-[ServiceRegister.Singleton]
+public interface IGitHubCredentials
+{
+    Task<HttpClient> CreateInstallationClientAsync(long installationId, CancellationToken ct);
+    Task<string?> GetBotLoginAsync(CancellationToken ct);
+}
+
+[ServiceRegister.Singleton.As<IGitHubCredentials>]
 public class GitHubAppTokenService(
     GitHubSettings settings,
     IHttpClientFactory httpClientFactory,
-    ILogger<GitHubAppTokenService> logger)
+    ILogger<GitHubAppTokenService> logger) : IGitHubCredentials
 {
     private readonly SemaphoreSlim _lock = new(1, 1);
     private readonly Dictionary<long, (string Token, DateTime ExpiresAt)> _tokenCache = [];
+
+    public async Task<HttpClient> CreateInstallationClientAsync(long installationId, CancellationToken ct)
+        => CreateClient(await GetInstallationTokenAsync(installationId, ct));
+
+    public async Task<string?> GetBotLoginAsync(CancellationToken ct)
+    {
+        try
+        {
+            // 用 App 自己的 JWT 确认身份，不信任 Webhook、评论或模型给出的机器人名称。
+            using var client = CreateClient(GenerateJwt());
+            var app = await client.GetFromJsonAsync<JsonElement>("app", ct);
+            if (settings.AppId > 0 && app.TryGetProperty("id", out var id) && id.TryGetInt64(out var appId)
+                && appId == settings.AppId && app.TryGetProperty("slug", out var slug)
+                && !string.IsNullOrWhiteSpace(slug.GetString()))
+                return $"{slug.GetString()}[bot]";
+
+            logger.LogWarning("GitHub App 身份不匹配或缺少 slug，跳过自动解决讨论");
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested
+            && ex is HttpRequestException or JsonException or InvalidOperationException or OperationCanceledException
+                or IOException or CryptographicException or ArgumentException)
+        {
+            logger.LogWarning(ex, "无法确认 GitHub App 身份，跳过自动解决讨论");
+        }
+
+        return null;
+    }
 
     public async Task<string> GetInstallationTokenAsync(long installationId, CancellationToken ct = default)
     {
@@ -57,17 +91,20 @@ public class GitHubAppTokenService(
         return $"{message}.{Base64UrlUrlEncode(signature)}";
     }
 
-    private async Task<string> ExchangeInstallationTokenAsync(string jwt, long installationId, CancellationToken ct)
+    private HttpClient CreateClient(string token)
     {
         var client = httpClientFactory.CreateClient();
+        client.BaseAddress = new Uri("https://api.github.com/");
         client.Timeout = TimeSpan.FromSeconds(30);
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", jwt);
-        client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github+json"));
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("GitHubAdaptor", "1.0"));
+        return client;
+    }
 
-        var response = await client.PostAsync(
-            $"https://api.github.com/app/installations/{installationId}/access_tokens",
-            null, ct);
+    private async Task<string> ExchangeInstallationTokenAsync(string jwt, long installationId, CancellationToken ct)
+    {
+        using var client = CreateClient(jwt);
+        using var response = await client.PostAsync($"app/installations/{installationId}/access_tokens", null, ct);
 
         response.EnsureSuccessStatusCode();
 
