@@ -58,7 +58,7 @@ public sealed class PullRequestHandler(
                 files.Add(path, file);
         }
 
-        var input = new ReviewInput(action, pr.Title, pr.Body, target.HeadSha, diff, initial.Threads, files);
+        var input = new ReviewInput(action, pr.Title, pr.Body, target, diff, initial.Threads, files);
         var report = await analyzer.AnalyzeAsync(input, ct);
         var assessments = report.Assessments.ToDictionary(a => a.ThreadId);
         var pending = initial.Threads.ToDictionary(t => t.Id);

@@ -17,10 +17,13 @@ public record ReviewComment(
 
 /// <summary>模型只接收本次评审的数据，不接收 GitHub 凭据和写入能力。</summary>
 public record ReviewInput(
-    string Action, string Title, string? Description, string HeadSha, string Diff,
-    IReadOnlyList<ReviewThread> Threads, IReadOnlyDictionary<string, string> Files);
+    string Action, string Title, string? Description, [property: JsonIgnore] ReviewTarget Target, string Diff,
+    IReadOnlyList<ReviewThread> Threads, IReadOnlyDictionary<string, string> Files)
+{
+    public string HeadSha => Target.HeadSha;
+}
 
-public record ReviewReport(IReadOnlyList<ThreadAssessment> Assessments, IReadOnlyList<InlineComment> Findings);
+public record ReviewReport(IReadOnlyList<ThreadAssessment> Assessments, IReadOnlyList<InlineComment> Findings, string Summary);
 
 public record ThreadAssessment(string ThreadId, string Status, string Reason, int? Line, string? Code);
 

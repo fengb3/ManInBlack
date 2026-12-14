@@ -170,6 +170,81 @@ public class GitHubReviewClientTests
         Assert.Equal(1, calls);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("{\"number\":42}")]
+    public async Task GetDiffAsync_RejectsEmptyOrNonDiffResponse(string content)
+    {
+        var client = CreateClient(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(content)
+        }));
+        await Assert.ThrowsAsync<InvalidDataException>(() => client.GetDiffAsync(Target, default));
+    }
+
+    [Fact]
+    public async Task GetDiffAsync_PreservesLargeChanges()
+    {
+        var diff = "diff --git a/sample b/sample\n" + new string('x', 315000) + "\n+last line";
+        var client = CreateClient(request =>
+        {
+            Assert.Equal("application/vnd.github.diff", Assert.Single(request.Headers.Accept).MediaType);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(diff) });
+        });
+        Assert.Equal(diff, await client.GetDiffAsync(Target, default));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task GetTreeAsync_ListsOnlyRegularFilesAtReviewedCommit(bool truncated)
+    {
+        var client = CreateClient(request =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.Equal($"https://api.github.com/repos/owner/repo/git/trees/{Target.HeadSha}?recursive=1",
+                request.RequestUri!.AbsoluteUri);
+            return Task.FromResult(Json(new
+            {
+                truncated,
+                tree = new[]
+                {
+                    new { path = "src/入口.cs", type = "blob", mode = "100644" },
+                    new { path = "tools/build.sh", type = "blob", mode = "100755" },
+                    new { path = "src", type = "tree", mode = "040000" },
+                    new { path = "dependency", type = "commit", mode = "160000" },
+                    new { path = "link.cs", type = "blob", mode = "120000" },
+                    new { path = "unknown", type = "blob", mode = "000000" },
+                    new { path = "other", type = "commit", mode = "100644" },
+                    new { path = "../outside", type = "blob", mode = "100644" },
+                    new { path = "/absolute", type = "blob", mode = "100644" },
+                    new { path = "dir\\file", type = "blob", mode = "100644" },
+                    new { path = "dir//file", type = "blob", mode = "100644" },
+                    new { path = "dir\nfile", type = "blob", mode = "100644" }
+                }
+            }));
+        });
+
+        var result = await client.GetTreeAsync(Target, default);
+
+        Assert.Equal(["src/入口.cs", "tools/build.sh"], result.Paths);
+        Assert.Equal(truncated, result.Truncated);
+    }
+
+    [Fact]
+    public async Task GetTreeAsync_RefusesUnpinnedRevisionBeforeRequest()
+    {
+        var client = CreateClient(_ => throw new InvalidOperationException("不应发出请求"));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.GetTreeAsync(Target with { HeadSha = "main" }, default));
+    }
+
+    [Fact]
+    public async Task GetTreeAsync_DoesNotReportFailedReadAsEmptyRepository()
+    {
+        var client = CreateClient(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)));
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.GetTreeAsync(Target, default));
+    }
+
     [Fact]
     public async Task GetFileAsync_UsesExactCommitAndEncodesEachPathSegment()
     {
@@ -188,10 +263,26 @@ public class GitHubReviewClientTests
     [InlineData("x/../a.cs")]
     [InlineData("/abs")]
     [InlineData("dir\\file")]
+    [InlineData("dir\nfile")]
+    [InlineData("C:/file")]
     public async Task GetFileAsync_RejectsUnsafePathsLocally(string path)
     {
         var client = CreateClient(_ => throw new InvalidOperationException("不应发出请求"));
         Assert.Null(await client.GetFileAsync(Target, path, default));
+    }
+
+    [Theory]
+    [InlineData(3, 5)]
+    [InlineData(1048577, 1048577)]
+    public async Task GetFileAsync_RejectsIncompleteOrOversizedContent(int bytes, int size)
+    {
+        string content = Convert.ToBase64String(Enumerable.Repeat((byte)'a', bytes).ToArray());
+        var client = CreateClient(_ => Task.FromResult(Json(new
+        {
+            type = "file", path = "src/X.cs", encoding = "base64", size, content
+        })));
+
+        Assert.Null(await client.GetFileAsync(Target, "src/X.cs", default));
     }
 
     private static object Thread(string id, bool resolved = false, bool reply = false, bool moreComments = false)

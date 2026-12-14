@@ -137,13 +137,36 @@ public sealed class GitHubReviewClient(IGitHubCredentials credentials) : IGitHub
     {
         using var client = await credentials.CreateInstallationClientAsync(target.InstallationId, ct);
         client.DefaultRequestHeaders.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github.diff"));
-        return await client.GetStringAsync($"{RepositoryUrl(target)}/pulls/{target.Number}", ct);
+        var diff = await client.GetStringAsync($"{RepositoryUrl(target)}/pulls/{target.Number}", ct);
+        if (!diff.StartsWith("diff --git ", StringComparison.Ordinal))
+            throw new InvalidDataException("GitHub 未返回有效的 PR 差异，已停止评审。");
+        return diff;
+    }
+
+    public async Task<RepositoryTree> GetTreeAsync(ReviewTarget target, CancellationToken ct)
+    {
+        if (!IsCommitSha(target.HeadSha))
+            throw new ArgumentException("查询仓库文件树需要完整的提交 SHA。", nameof(target));
+
+        using var client = await credentials.CreateInstallationClientAsync(target.InstallationId, ct);
+        var tree = await client.GetFromJsonAsync<JsonElement>(
+            $"{RepositoryUrl(target)}/git/trees/{target.HeadSha}?recursive=1", ct);
+        List<string> paths = [];
+        foreach (var entry in tree.GetProperty("tree").EnumerateArray())
+        {
+            // 符号链接也是 blob。只接受普通文件及带可执行位的普通文件，不跟随链接或子模块。
+            if (entry.GetProperty("type").ValueEquals("blob")
+                && entry.GetProperty("mode").GetString() is "100644" or "100755"
+                && entry.GetProperty("path").GetString() is { } path && !path.Split('/').Any(UnsafeSegment))
+                paths.Add(path);
+        }
+        return new(paths, tree.GetProperty("truncated").GetBoolean());
     }
 
     public async Task<string?> GetFileAsync(ReviewTarget target, string path, CancellationToken ct)
     {
         var parts = path.Split('/');
-        if (parts.Any(UnsafeSegment) || target.HeadSha.Length != 40 || !target.HeadSha.All(Uri.IsHexDigit))
+        if (parts.Any(UnsafeSegment) || !IsCommitSha(target.HeadSha))
             return null;
 
         var encoded = string.Join('/', parts.Select(Uri.EscapeDataString));
@@ -157,9 +180,12 @@ public sealed class GitHubReviewClient(IGitHubCredentials credentials) : IGitHub
             if (!response.IsSuccessStatusCode) return null;
             var file = await response.Content.ReadFromJsonAsync<JsonElement>(ct);
             if (file.GetProperty("type").GetString() != "file" || file.GetProperty("path").GetString() != path
-                || file.GetProperty("encoding").GetString() != "base64")
+                || file.GetProperty("encoding").GetString() != "base64"
+                || file.GetProperty("content").GetString() is not { } content)
                 return null;
-            var bytes = Convert.FromBase64String(file.GetProperty("content").GetString() ?? "");
+            var bytes = Convert.FromBase64String(content);
+            if (bytes.Length > 1024 * 1024 || (file.TryGetProperty("size", out var size) && size.GetInt64() != bytes.Length))
+                return null;
             return bytes.Contains((byte)0) ? null : new UTF8Encoding(false, true).GetString(bytes);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested &&
@@ -207,7 +233,11 @@ public sealed class GitHubReviewClient(IGitHubCredentials credentials) : IGitHub
         => item.GetProperty(name).GetString() is { Length: > 0 } value
             ? value : throw new InvalidOperationException($"GitHub 缺少必要字段 {name}");
 
-    private static bool UnsafeSegment(string part) => part is "" or "." or ".." || part.Contains('\\');
+    private static bool IsCommitSha(string sha) => sha is { Length: 40 } && sha.All(Uri.IsHexDigit);
+
+    private static bool UnsafeSegment(string part) =>
+        part is "" or "." or ".." || part.Contains('\\') || part.Any(char.IsControl)
+        || (part is [var drive, ':'] && char.IsAsciiLetter(drive));
 
     private static (string Owner, string Name) RepositoryParts(ReviewTarget target)
     {

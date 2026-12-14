@@ -27,19 +27,14 @@ internal sealed record ReviewSummary(string Body, IReadOnlyList<InlineComment> C
             comments.Add(finding with { Body = PlainText(finding.Body) });
         }
 
-        var summary = new StringBuilder();
-        var mode = input.Action == "synchronize" ? "复审" : "初审";
-        summary.AppendLine($"### {mode} · `{input.HeadSha[..7]}`").AppendLine();
-        if (comments.Count > 0)
-            summary.AppendLine($"发现 {comments.Count} 个新问题，具体建议见行内评论。");
+        // 保留模型正文的段落，定位失败和讨论处理结果以程序实际记录为准。
+        var summary = new StringBuilder(Escape(report.Summary.Trim()));
         if (unlocated > 0)
-            summary.AppendLine($"另有 {unlocated} 条分析结果无法定位到新增行，请人工核查。");
-        if (comments.Count == 0 && unlocated == 0)
-            summary.AppendLine("未发现新的可操作问题。");
+            summary.AppendLine().AppendLine().Append($"有 {unlocated} 条分析结果无法定位到新增行，请人工核查。");
 
         var byId = report.Assessments.ToDictionary(a => a.ThreadId);
         if (input.Threads.Count > 0)
-            summary.AppendLine().AppendLine("**已有讨论**").AppendLine();
+            summary.AppendLine().AppendLine().AppendLine("**已有讨论**").AppendLine();
         foreach (var thread in input.Threads)
         {
             var assessment = byId[thread.Id];
@@ -61,9 +56,10 @@ internal sealed record ReviewSummary(string Body, IReadOnlyList<InlineComment> C
     private static string Normalize(string body) =>
         string.Concat(body.Where(char.IsLetterOrDigit)).ToUpperInvariant();
 
-    // 禁止借模型输出伪造评审标记、触发提及或注入额外的 Markdown 段落。
-    private static string PlainText(string value) => value.ReplaceLineEndings(" ").Trim()
-        .Replace("@", "@\u200b").Replace("<", "&lt;");
+    // 阻止伪造评审标记和触发提及。行内评论、路径及判断理由另限制为单行。
+    private static string Escape(string value) => value.Replace("@", "@\u200b").Replace("<", "&lt;");
+
+    private static string PlainText(string value) => Escape(value.ReplaceLineEndings(" ").Trim());
 
     /// <summary>解析统一差异中新增行在新文件的位置，只允许在这些行上提交 RIGHT 评论。</summary>
     private static HashSet<(string Path, int Line)> AddedLines(string diff)

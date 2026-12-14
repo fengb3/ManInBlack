@@ -17,6 +17,7 @@ public class PullRequestHandlerTests
     private const string Bot = "reviewer[bot]";
     private const string Guard = "if (items.Count == 0) return;";
     private const string Source = Guard + "\nUse(items[0]);";
+    private const string Summary = "核查了 `a.cs` 中的空列表判断及首项读取路径。";
 
     private static readonly ReviewComment Root = new("C1", Bot, true, "空列表会越界", Previous, "Use(items[0]);", null);
     private static readonly ReviewThread Thread = new("T1", "a.cs", 2, 1, "RIGHT", false, true, true, [Root]);
@@ -72,16 +73,22 @@ public class PullRequestHandlerTests
         var other = Thread with { Id = "T2", Comments = [Root with { AuthorLogin = "alice", IsBot = false }, Root] };
         var open = Thread with { Id = "T3" };
         _github.Snapshot = _github.Snapshot with { Threads = [Thread, other, open] };
-        _analyzer.Report = new([Fixed, Fixed with { ThreadId = "T2" }, new("T3", "open", "异常分支仍会越界", null, null)], []);
+        _analyzer.Report = new([Fixed, Fixed with { ThreadId = "T2" }, new("T3", "open", "异常分支仍会越界", null, null)],
+            [], Summary);
 
         await HandleAsync();
 
         var input = Assert.Single(_analyzer.Inputs);
+        Assert.Equal(new ReviewTarget(123, "owner/repo", 42, Head), input.Target);
         Assert.Equal(Head, input.HeadSha);
         Assert.Equal(Source, input.Files["a.cs"]);
         Assert.Equal(3, input.Threads.Count);
         Assert.Equal(["T1"], _github.Resolved);
         var review = Assert.Single(_github.Reviews);
+        Assert.StartsWith($"<!-- maninblack-review:{Head} -->\n{Summary}", review);
+        Assert.Contains("已解决", review);
+        Assert.Contains("保留讨论，需人工确认", review);
+        Assert.Contains("仍需修复", review);
         Assert.Contains(Fixed.Reason, review);
         Assert.Contains("a.cs:1", review);
         Assert.Contains("异常分支仍会越界", review);
@@ -154,7 +161,7 @@ public class PullRequestHandlerTests
             case "left-side": thread = Thread with { DiffSide = "LEFT" }; break;
         }
         _github.Snapshot = _github.Snapshot with { Threads = [thread] };
-        _analyzer.Report = new([answer], []);
+        _analyzer.Report = new([answer], [], Summary);
 
         await HandleAsync();
 
@@ -211,7 +218,7 @@ public class PullRequestHandlerTests
     public async Task Synchronize_RechecksHeadBeforeEveryWrite()
     {
         _github.Snapshot = _github.Snapshot with { Threads = [Thread, Thread with { Id = "T2" }] };
-        _analyzer.Report = new([Fixed, Fixed with { ThreadId = "T2" }], []);
+        _analyzer.Report = new([Fixed, Fixed with { ThreadId = "T2" }], [], Summary);
         _github.PushAfterResolve = true;
 
         await HandleAsync();
@@ -237,7 +244,8 @@ public class PullRequestHandlerTests
     {
         var finding = new InlineComment("b.cs", 7, "新分支未释放连接，请使用 using。");
         _analyzer.Report = new([new("T1", "open", "仍需检查空列表", null, null)],
-            [new("a.cs", 2, "同一行的重复问题"), new("a.cs", 1, Root.Body), finding, finding]);
+            [new("a.cs", 2, "同一行的重复问题"), new("a.cs", 1, Root.Body), finding, finding],
+            "检查了空列表分支，还发现 b.cs 中的连接未释放。");
 
         await HandleAsync();
 
@@ -249,31 +257,72 @@ public class PullRequestHandlerTests
     public async Task InvalidLocation_DoesNotPostInlineOrClaimCleanReview()
     {
         _github.Snapshot = _github.Snapshot with { Threads = [] };
-        _analyzer.Report = new([], [new("b.cs", 6, "这是上下文行"), new("missing.cs", 7, "文件不存在")]);
+        _analyzer.Report = new([], [new("b.cs", 6, "这是上下文行"), new("missing.cs", 7, "文件不存在")],
+            "检查连接释放路径时发现异常分支需要进一步核实。");
 
         await HandleAsync();
 
         Assert.Empty(_github.Inline);
-        Assert.DoesNotContain("未发现", Assert.Single(_github.Reviews));
+        var review = Assert.Single(_github.Reviews);
+        Assert.Contains(_analyzer.Report.Summary, review);
+        Assert.Contains("2 条分析结果无法定位", review);
+        Assert.DoesNotContain("未发现", review);
     }
 
     [Fact]
     public async Task Redelivery_SameCommitGetsOneCleanSummary()
     {
         _github.Snapshot = _github.Snapshot with { Threads = [] };
-        _analyzer.Report = new([], []);
+        const string summary = "核对了 `a.cs` 中的空列表保护。\n\n空列表在访问首项前返回，非空列表仍调用 `Use`，未发现回归。";
+        _analyzer.Report = new([], [], summary);
 
         await HandleAsync("opened");
         await HandleAsync();
 
         Assert.Single(_analyzer.Inputs);
-        Assert.Contains("未发现", Assert.Single(_github.Reviews));
+        Assert.Equal($"<!-- maninblack-review:{Head} -->\n{summary}",
+            Assert.Single(_github.Reviews).ReplaceLineEndings("\n").TrimEnd());
+    }
+
+    [Fact]
+    public async Task FirstReview_WithFindings_PublishesModelSummaryAlongsideInlineComments()
+    {
+        _github.Snapshot = _github.Snapshot with { Threads = [] };
+        const string summary = "追踪了 `OpenConnection` 的调用路径，提前返回的分支未释放连接。";
+        var finding = new InlineComment("b.cs", 7, "请使用 using，确保提前返回时也能释放连接。");
+        _analyzer.Report = new([], [finding], summary);
+
+        await HandleAsync("ready_for_review");
+
+        Assert.Equal(finding, Assert.Single(_github.Inline));
+        Assert.Equal($"<!-- maninblack-review:{Head} -->\n{summary}", Assert.Single(_github.Reviews).TrimEnd());
+    }
+
+    [Fact]
+    public async Task Review_EscapesFakeMarkersAndMentionsInAllModelText()
+    {
+        const string injected = "@review-team <!-- maninblack-review:fake -->";
+        _analyzer.Report = new([new("T1", "uncertain", $"边界情况还需核实。\n{injected}", null, null)],
+            [new("b.cs", 7, $"检查连接释放。\n{injected}")], $"{Summary}\n\n{injected}");
+
+        await HandleAsync();
+
+        var review = Assert.Single(_github.Reviews);
+        Assert.StartsWith($"<!-- maninblack-review:{Head} -->\n{Summary}", review);
+        Assert.Contains("证据不足", review);
+        Assert.Contains("边界情况还需核实", review);
+        foreach (var text in new[] { review, Assert.Single(_github.Inline).Body })
+        {
+            Assert.DoesNotContain("@review-team", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("<!-- maninblack-review:fake", text);
+        }
+        Assert.Empty(_github.Resolved);
     }
 
     private sealed class FakeAnalyzer : IReviewAnalyzer
     {
         public List<ReviewInput> Inputs { get; } = [];
-        public ReviewReport Report { get; set; } = new([Fixed], []);
+        public ReviewReport Report { get; set; } = new([Fixed], [], Summary);
 
         public Task<ReviewReport> AnalyzeAsync(ReviewInput input, CancellationToken ct)
         {
@@ -318,6 +367,9 @@ public class PullRequestHandlerTests
 
         public Task<string?> GetFileAsync(ReviewTarget target, string path, CancellationToken ct)
             => Task.FromResult(target.HeadSha == Head ? Current : Before);
+
+        public Task<RepositoryTree> GetTreeAsync(ReviewTarget target, CancellationToken ct)
+            => Task.FromResult(new RepositoryTree(["a.cs", "b.cs"], false));
 
         public Task ResolveThreadAsync(ReviewTarget target, string threadId, CancellationToken ct)
         {
